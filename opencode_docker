@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+# opencode_docker - run OpenCode inside a Docker sandbox.
+#
+# The current directory is mounted at its real host path, so OpenCode sees the
+# same working directory (and the same per-folder session key) it would on the
+# Mac. It is the only host path exposed. Config, credentials and git identity
+# are copied in from read-only seeds; nothing on the host is writable except
+# the project.
+#
+# Any number of sandboxes can run at once: they share the session volume the
+# way several `opencode` processes share ~/.local/share/opencode.
+#
+# Paths that git ignores are masked inside the sandbox: the project is mounted
+# whole (that keeps every directory writable), and each top-most ignored file or
+# directory is covered by an empty read-only placeholder. Ignored content is
+# therefore unreadable from inside the sandbox while new files still persist.
+
+set -euo pipefail
+
+IMAGE="${OPENCODE_DOCKER_IMAGE:-opencode_docker}"
+# Resolve the script path through symlinks (it is linked into ~/.local/bin).
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  SOURCE_DIR="$(cd -P "$(dirname -- "$SOURCE")" && pwd -P)"
+  SOURCE="$(readlink -- "$SOURCE")"
+  case "$SOURCE" in
+    /*) ;;
+    *) SOURCE="$SOURCE_DIR/$SOURCE" ;;
+  esac
+done
+TOOL_DIR="$(cd -P "$(dirname -- "$SOURCE")" && pwd -P)"
+HOME_VOLUME="${OPENCODE_DOCKER_HOME_VOLUME:-opencode_docker-home}"
+STAMP="$TOOL_DIR/.image-stamp"
+
+die() { printf 'opencode_docker: %s\n' "$*" >&2; exit 1; }
+say() { printf 'opencode_docker: %s\n' "$*" >&2; }
+
+# Placeholders that mask .gitignore'd paths; created in the mounts section and
+# removed when the launcher exits.
+mask_tmp=""
+cleanup() {
+  if [ -n "$mask_tmp" ]; then
+    rm -rf "$mask_tmp"
+  fi
+  return 0
+}
+trap cleanup EXIT INT TERM
+
+# Umbrella folders hold several independent projects. Exposing one is allowed,
+# but only these exact paths: broader parents ($HOME/Documents, $HOME) stay
+# refused.
+is_umbrella() {
+  case "$1" in
+    "$HOME/Documents/Programming") return 0 ;;
+  esac
+  return 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: opencode_docker [opencode arguments]
+
+Runs OpenCode in a Docker sandbox. The directory you run it from is mounted at
+its real host path and is the only host path the container can see. Sessions
+are keyed by that path, exactly as with the native `opencode` binary, so
+several folders can be open at once.
+
+Subcommands:
+  opencode_docker                 start the TUI
+  opencode_docker shell           open bash in the sandbox for this folder
+  opencode_docker rebuild         rebuild the image
+  opencode_docker help            show this help
+
+Examples:
+  cd ~/Documents/Programming/myproject && opencode_docker
+  cd ~/Documents/Programming && opencode_docker   # umbrella: all projects
+  opencode_docker -c
+  opencode_docker run "summarise this repository"
+  OPENCODE_DOCKER_READONLY=1 opencode_docker
+  OPENCODE_DOCKER_PORTS=8000 opencode_docker shell
+
+Environment:
+  OPENCODE_DOCKER_READONLY=1              mount the project read-only
+  OPENCODE_DOCKER_PORTS=8000,5432         publish ports (host:container match)
+  OPENCODE_DOCKER_REBUILD=1               rebuild the image before starting
+  OPENCODE_DOCKER_VERBOSE=1               print the docker command
+  OPENCODE_DOCKER_HOME_VOLUME=<name>      use a different session volume
+  OPENCODE_DOCKER_MASK_IGNORED=0          expose .gitignore'd paths as they are
+                                          (by default they read as empty inside
+                                          the sandbox)
+  OPENCODE_DOCKER_EXPOSE_TOOLING=1        let the sandbox write to this
+                                          tooling directory when it is inside
+                                          the workspace (read-only otherwise)
+EOF
+}
+
+MODE=tui
+case "${1:-}" in
+  help|-h|--help) usage; exit 0 ;;
+  rebuild) shift; MODE=rebuild ;;
+  shell) shift; MODE=shell ;;
+esac
+
+command -v docker >/dev/null 2>&1 || die "docker CLI not found"
+docker info >/dev/null 2>&1 || die "Docker daemon is not running (start Docker Desktop)"
+
+# ---------------------------------------------------------------------------
+# Build / rebuild
+# ---------------------------------------------------------------------------
+build_image() {
+  say "building image $IMAGE from $TOOL_DIR"
+  docker build -t "$IMAGE" "$TOOL_DIR"
+  touch "$STAMP"
+}
+
+if [ "$MODE" = "rebuild" ]; then
+  build_image
+  exit 0
+fi
+
+stale=0
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  stale=1
+elif [ ! -f "$STAMP" ]; then
+  stale=1
+else
+  for f in Dockerfile environment.yml entrypoint.sh merge-config.py container-notes.md; do
+    [ "$TOOL_DIR/$f" -nt "$STAMP" ] && stale=1
+  done
+fi
+[ "${OPENCODE_DOCKER_REBUILD:-0}" = "1" ] && stale=1
+[ "$stale" = "1" ] && build_image
+
+# ---------------------------------------------------------------------------
+# Which project is being exposed?
+# ---------------------------------------------------------------------------
+project="$(pwd -P)"
+[ -d "$project" ] || die "not a directory: $project"
+
+umbrella=0
+is_umbrella "$project" && umbrella=1
+
+case "$project" in
+  "$HOME"|"/"|"$HOME/Documents"|"$HOME/Desktop"|"$HOME/Downloads")
+    die "refusing to expose $project; cd into a specific project first" ;;
+  "$TOOL_DIR"|"$TOOL_DIR"/*)
+    die "refusing to expose the opencode_docker tooling directory" ;;
+esac
+
+[ "$umbrella" = 1 ] && say "umbrella workspace: every project under $project is visible to the sandbox"
+
+# ---------------------------------------------------------------------------
+# Mounts
+# ---------------------------------------------------------------------------
+mounts=()
+
+# Read-only seeds, only if the source exists (Docker would otherwise create a
+# bogus directory on the host).
+[ -d "$HOME/.config/opencode" ] && mounts+=(-v "$HOME/.config/opencode:/seed/config:ro")
+# Sandbox permission overlay: merged into the seeded config at container start,
+# so the host copy stays restrictive and the sandbox stays permissive.
+[ -f "$TOOL_DIR/sandbox-permissions.jsonc" ] && mounts+=(-v "$TOOL_DIR/sandbox-permissions.jsonc:/seed/sandbox.jsonc:ro")
+[ -f "$HOME/.local/share/opencode/auth.json" ] && mounts+=(-v "$HOME/.local/share/opencode/auth.json:/seed/auth.json:ro")
+[ -f "$HOME/.gitconfig" ] && mounts+=(-v "$HOME/.gitconfig:/seed/gitconfig:ro")
+
+# Per-project dependency volumes, so Linux builds never overwrite the macOS
+# .venv / node_modules.
+hash="$(printf '%s' "$project" | shasum -a 1 | cut -c1-10)"
+container_name="opencode_docker-$hash-$$"
+
+needs_venv=0
+[ -d "$project/.venv" ] && needs_venv=1
+for marker in pyproject.toml requirements.txt Pipfile setup.py environment.yml; do
+  [ -e "$project/$marker" ] && needs_venv=1
+done
+# Umbrella roots have no markers of their own; still back the root-level
+# .venv/node_modules with volumes so Linux artifacts never land in the host tree.
+[ "$umbrella" = 1 ] && needs_venv=1
+
+needs_node=0
+[ -d "$project/node_modules" ] && needs_node=1
+[ -f "$project/package.json" ] && needs_node=1
+[ "$umbrella" = 1 ] && needs_node=1
+
+dep_volumes=()
+[ "$needs_venv" = 1 ] && dep_volumes+=("opencode_docker-venv-$hash")
+[ "$needs_node" = 1 ] && dep_volumes+=("opencode_docker-node-$hash")
+
+# A volume mounted at a path the image does not contain is created root-owned,
+# so the sandbox user could not install into it. Initialise each new volume as
+# the sandbox uid; existing volumes are left alone.
+if [ ${#dep_volumes[@]} -gt 0 ]; then
+  new_volumes=()
+  for vol in "${dep_volumes[@]}"; do
+    docker volume inspect "$vol" >/dev/null 2>&1 || new_volumes+=("$vol")
+  done
+  if [ ${#new_volumes[@]} -gt 0 ]; then
+    init_mounts=()
+    for vol in "${new_volumes[@]}"; do init_mounts+=(-v "$vol:/deps/$vol"); done
+    docker run --rm --user 0 --cap-add CHOWN "${init_mounts[@]}" \
+      --entrypoint sh "$IMAGE" -c 'chown 1000:1000 /deps/*'
+  fi
+fi
+
+[ "$needs_venv" = 1 ] && mounts+=(-v "opencode_docker-venv-$hash:$project/.venv")
+[ "$needs_node" = 1 ] && mounts+=(-v "opencode_docker-node-$hash:$project/node_modules")
+
+# Mount the project at its real host path. OpenCode keys sessions by working
+# directory, so this is what makes a sandbox behave like `opencode` run here:
+# its own session list and `-c`, alongside other folders' sessions.
+project_mount="$project:$project"
+[ "${OPENCODE_DOCKER_READONLY:-0}" = "1" ] && project_mount="$project:$project:ro"
+mounts+=(-v "$project_mount")
+
+# Hide what git ignores. Mounting only the non-ignored files would leave every
+# directory that also holds an ignored sibling as a plain rootfs directory, and
+# this sandbox runs --read-only: creating a new file there would fail. So the
+# tree stays mounted whole and each top-most ignored file or directory is
+# covered by an empty read-only placeholder instead. Ignored content is
+# unreachable, everything else stays writable.
+masked=0
+if [ "${OPENCODE_DOCKER_MASK_IGNORED:-1}" = "1" ]; then
+  if command -v python3 >/dev/null 2>&1 && [ -f "$TOOL_DIR/gitignore-masks.py" ]; then
+    tmp_root="${TMPDIR:-/tmp}"
+    mask_tmp="$(mktemp -d "${tmp_root%/}/opencode_docker.mask.XXXXXX")"
+    : >"$mask_tmp/empty-file"
+    mkdir "$mask_tmp/empty-dir"
+    while IFS= read -r -d '' kind && IFS= read -r -d '' rel; do
+      case "$rel" in
+        # Dependency volumes are mounted at these paths, later mounts win.
+        node_modules|.venv) continue ;;
+      esac
+      case "$kind" in
+        d) mounts+=(-v "$mask_tmp/empty-dir:$project/$rel:ro") ;;
+        *) mounts+=(-v "$mask_tmp/empty-file:$project/$rel:ro") ;;
+      esac
+      masked=$((masked + 1))
+    done < <(python3 "$TOOL_DIR/gitignore-masks.py" "$project")
+    if [ "$masked" -eq 0 ]; then
+      rm -rf "$mask_tmp"
+      mask_tmp=""
+    fi
+  else
+    say "python3 or gitignore-masks.py missing; .gitignore'd paths stay visible"
+  fi
+fi
+
+mounts+=(-v "$HOME_VOLUME:/home/oc")
+
+[ "$masked" -gt 0 ] && say "masking $masked .gitignore path(s) inside the sandbox"
+
+# When the tooling directory sits inside the workspace (umbrella roots), overlay
+# it read-only so the sandbox cannot rewrite its own Dockerfile or launcher and
+# change how future sessions are started.
+case "$TOOL_DIR" in
+  "$project"/*)
+    if [ "${OPENCODE_DOCKER_EXPOSE_TOOLING:-0}" = "1" ]; then
+      say "tooling directory exposed read-write by request"
+    else
+      mounts+=(-v "$TOOL_DIR:$TOOL_DIR:ro")
+    fi
+    ;;
+esac
+
+# ---------------------------------------------------------------------------
+# Optional published ports
+# ---------------------------------------------------------------------------
+port_args=()
+if [ -n "${OPENCODE_DOCKER_PORTS:-}" ]; then
+  IFS=',' read -r -a wanted_ports <<<"$OPENCODE_DOCKER_PORTS"
+  for p in "${wanted_ports[@]}"; do
+    p="${p//[[:space:]]/}"
+    [ -n "$p" ] && port_args+=(-p "$p:$p")
+  done
+fi
+
+# ---------------------------------------------------------------------------
+# TTY handling (piped output must not get -t)
+# ---------------------------------------------------------------------------
+tty_args=(-i)
+[ -t 0 ] && [ -t 1 ] && tty_args=(-it)
+
+# ---------------------------------------------------------------------------
+# Run
+# ---------------------------------------------------------------------------
+if [ "$MODE" = "shell" ]; then
+  # Reuse the sandbox already running for this folder instead of starting a
+  # second one that would edit the same files from another container.
+  running="$(docker ps -q --filter "label=opencode_docker.hash=$hash")"
+  running="${running%%$'\n'*}"
+  if [ -n "$running" ]; then
+    say "using the sandbox already running for $project"
+    docker exec "${tty_args[@]}" "$running" bash "$@"
+    exit $?
+  fi
+  set -- bash "$@"
+else
+  set -- opencode "$@"
+fi
+
+docker_args=(
+  run --rm "${tty_args[@]}" --init
+  --name "$container_name"
+  --label "opencode_docker.hash=$hash"
+  --label "opencode_docker.workspace=$project"
+  --hostname opencode
+  --read-only
+  --tmpfs /tmp:rw,exec,size=2g
+  --cap-drop ALL
+  --security-opt no-new-privileges
+  --pids-limit 2048
+  "${mounts[@]}"
+  -w "$project"
+  -e HOME=/home/oc
+  # Config, state and cache live on the container's tmpfs: every instance gets
+  # its own copy, so simultaneous launches never rewrite each other's config or
+  # dead service registrations. Session data stays on the shared volume.
+  -e XDG_CONFIG_HOME=/tmp/oc/config
+  -e XDG_STATE_HOME=/tmp/oc/state
+  -e XDG_CACHE_HOME=/tmp/oc/cache
+  -e TERM
+  -e COLORTERM
+  -e OPENCODE_DISABLE_AUTOUPDATE=1
+  -e OPENCODE_DOCKER_SANDBOX=1
+  "${port_args[@]+"${port_args[@]}"}"
+  "$IMAGE"
+  "$@"
+)
+
+if [ "${OPENCODE_DOCKER_VERBOSE:-0}" = "1" ]; then
+  printf 'docker' >&2
+  printf ' %q' "${docker_args[@]}" >&2
+  printf '\n' >&2
+fi
+
+# Not exec: the EXIT trap has to remove the mask placeholders once docker is
+# gone.
+docker "${docker_args[@]}"

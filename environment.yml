@@ -1,0 +1,77 @@
+# Base environment baked into the OpenCode sandbox image.
+#
+# Add packages here and run `opencode_docker rebuild`. Runtime pip/conda
+# installs are not persistent (the container root filesystem is read-only).
+
+name: sandbox
+
+channels:
+  - conda-forge
+
+dependencies:
+  - python=3.12
+  - pip
+
+  # --- data science -------------------------------------------------------
+  - numpy
+  - pandas
+  - scipy
+  - scikit-learn
+  - statsmodels
+  - polars
+  - pyarrow
+  - duckdb
+  - xgboost
+  - lightgbm
+
+  # --- visualization ------------------------------------------------------
+  - matplotlib
+  - seaborn
+  - plotly
+
+  # --- spreadsheets / sql / parsing --------------------------------------
+  - openpyxl
+  - xlsxwriter
+  - sqlalchemy
+  - requests
+  - httpx
+  - beautifulsoup4
+  - lxml
+
+  # --- helpers ------------------------------------------------------------
+  - pydantic
+  - python-dotenv
+  - tqdm
+  - rich
+  - typer
+  - click
+  - pillow
+
+  # --- development tooling ------------------------------------------------
+  - pytest
+  - pytest-cov
+  - hypothesis
+  - ruff
+  - mypy
+  - black
+  - isort
+
+  # --- web development (installed with pip for current versions) ----------
+  - pip:
+      - "Django>=5.2,<6"
+      - djangorestframework
+      - django-htmx
+      - django-filter
+      - django-cors-headers
+      - django-extensions
+      - django-debug-toolbar
+      - drf-spectacular
+      - whitenoise
+      - gunicorn
+      - "uvicorn[standard]"
+      - watchfiles
+      - "psycopg[binary]"
+      - redis
+      - pytest-django
+      - factory-boy
+      - coverage
