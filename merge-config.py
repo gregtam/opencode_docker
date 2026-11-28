@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""Merge the sandbox permission overlay into the seeded OpenCode config.
+"""Merge a sandbox overlay into the seeded OpenCode config.
 
 The container receives a read-only copy of the host config at /seed/config and
-rsyncs it into the per-container config directory. This script then layers
-/seed/sandbox.jsonc on top of that copy so the sandbox runs with relaxed rules
-while the host file stays restrictive.
+rsyncs it into the per-container config directory. This script then layers an
+overlay on top of that copy so the sandbox runs with relaxed rules (and its own
+CLI settings) while the host files stay untouched.
 
-Merge semantics: top-level keys are replaced, not deep-merged. The overlay only
-defines `permissions` and `policies`, but may also define `model`, so the host's
-model setting will be overridden in the container.
+Invoked twice by the entrypoint:
+  * sandbox.jsonc      -> opencode.jsonc / opencode.json (permissions, model)
+  * cli-overlay.jsonc  -> cli.json (theme; created when the host has none)
+
+Selection is by environment variable:
+  OPENCODE_DOCKER_OVERLAY   overlay path
+  OPENCODE_DOCKER_TARGETS   comma-separated target filenames
+  OPENCODE_DOCKER_CREATE    "1" to create the first target when none exists
+
+Merge semantics: top-level keys are replaced, not deep-merged. The permission
+overlay only defines `permissions` and `policies`, but may also define `model`,
+so the host's model setting will be overridden in the container.
 
 Exit status is non-zero when a merge was attempted and failed; the caller can
 decide whether to continue with the unmerged (restrictive) config.
@@ -25,7 +34,14 @@ CONFIG_DIR = os.path.join(
     os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")), "opencode"
 )
 OVERLAY = os.environ.get("OPENCODE_DOCKER_OVERLAY", "/seed/sandbox.jsonc")
-TARGETS = ("opencode.jsonc", "opencode.json")
+TARGETS = tuple(
+    name.strip()
+    for name in os.environ.get(
+        "OPENCODE_DOCKER_TARGETS", "opencode.jsonc,opencode.json"
+    ).split(",")
+    if name.strip()
+)
+CREATE = os.environ.get("OPENCODE_DOCKER_CREATE", "0") == "1"
 
 
 def strip_jsonc(text: str) -> str:
@@ -96,22 +112,25 @@ def main() -> int:
         return 1
 
     merged_any = False
-    for name in TARGETS:
+    for index, name in enumerate(TARGETS):
         target = os.path.join(CONFIG_DIR, name)
         if not os.path.exists(target):
-            continue
-        try:
-            base = load_jsonc(target)
-        except (OSError, json.JSONDecodeError) as error:
-            print(f"merge-config: cannot read {name}: {error}", file=sys.stderr)
-            return 1
+            if not (CREATE and index == 0):
+                continue
+            base: dict = {}
+        else:
+            try:
+                base = load_jsonc(target)
+            except (OSError, json.JSONDecodeError) as error:
+                print(f"merge-config: cannot read {name}: {error}", file=sys.stderr)
+                return 1
         base.update(overlay)
         try:
             write_atomic(target, base)
         except OSError as error:
             print(f"merge-config: cannot write {name}: {error}", file=sys.stderr)
             return 1
-        print(f"merge-config: applied sandbox overlay to {name}", file=sys.stderr)
+        print(f"merge-config: applied overlay to {name}", file=sys.stderr)
         merged_any = True
 
     if not merged_any:

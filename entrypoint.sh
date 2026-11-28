@@ -39,6 +39,17 @@ if [ -f /seed/sandbox.jsonc ]; then
     || printf 'opencode_docker: overlay merge failed; keeping seeded config\n' >&2
 fi
 
+# Sandbox-only CLI settings overlay (theme). Merged into cli.json after the
+# host copy, so the sandbox theme differs without editing the host file. The
+# target is created when the host has no cli.json.
+if [ -f /seed/cli-overlay.jsonc ]; then
+  OPENCODE_DOCKER_OVERLAY=/seed/cli-overlay.jsonc \
+  OPENCODE_DOCKER_TARGETS=cli.json \
+  OPENCODE_DOCKER_CREATE=1 \
+    python3 /opt/opencode_docker/merge-config.py \
+    || printf 'opencode_docker: CLI overlay merge failed; keeping seeded cli.json\n' >&2
+fi
+
 # Sandbox-specific instructions live alongside the user's global AGENTS.md.
 if [ -f /opt/opencode_docker/container-notes.md ]; then
   cat /opt/opencode_docker/container-notes.md >> "$XDG_CONFIG_HOME/opencode/AGENTS.md"

@@ -160,6 +160,8 @@ mounts=()
 # Sandbox permission overlay: merged into the seeded config at container start,
 # so the host copy stays restrictive and the sandbox stays permissive.
 [ -f "$TOOL_DIR/sandbox-permissions.jsonc" ] && mounts+=(-v "$TOOL_DIR/sandbox-permissions.jsonc:/seed/sandbox.jsonc:ro")
+# Sandbox-only CLI overlay (theme), merged into the seeded cli.json at start.
+[ -f "$TOOL_DIR/sandbox-cli.jsonc" ] && mounts+=(-v "$TOOL_DIR/sandbox-cli.jsonc:/seed/cli-overlay.jsonc:ro")
 [ -f "$HOME/.local/share/opencode/auth.json" ] && mounts+=(-v "$HOME/.local/share/opencode/auth.json:/seed/auth.json:ro")
 [ -f "$HOME/.gitconfig" ] && mounts+=(-v "$HOME/.gitconfig:/seed/gitconfig:ro")
 
