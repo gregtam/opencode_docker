@@ -1,7 +1,23 @@
 {
   // Sandbox-only CLI settings overlay, merged into the seeded cli.json at
-  // container start. Keeps the host's theme (and the rest of the host CLI
-  // settings) untouched.
+  // container start. Top-level keys replace the host values rather than
+  // deep-merging, so `plugins` below is the sandbox's complete plugin list.
+  //
+  // The Vim plugin is declared here (and not left to the host config) so the
+  // sandbox always gets the same editing behaviour, including the `kj` escape
+  // sequence mapped to <Esc>.
+  "plugins": [
+    {
+      "package": "@leohenon/opencode-vim-plugin@beta",
+      "options": {
+        "enabled": true,
+        "vim_initial_mode": "insert",
+        "vim_escape_sequence": "kj",
+        "vim_enter_submit": true,
+        "vim_insert_after_submit": true
+      }
+    }
+  ],
   "theme": {
     "name": "tokyonight"
   }
