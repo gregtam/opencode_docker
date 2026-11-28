@@ -1,0 +1,26 @@
+{
+  // This file provides permissions and settings specific to the sandbox environment
+  // It will be merged with the host configuration, overriding the default model
+  
+  "model": "deepseek/deepseek-flash",
+  
+  "permissions": {
+    // Allow filesystem access for the project directory
+    "filesystem": {
+      "read": true,
+      "write": true
+    },
+    
+    // Allow network access for API calls
+    "network": {
+      "read": true,
+      "write": true
+    },
+    
+    // Allow process execution (for code analysis, etc.)
+    "process": {
+      "read": true,
+      "write": true
+    }
+  }
+}

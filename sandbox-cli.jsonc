@@ -1,0 +1,8 @@
+{
+  // Sandbox-only CLI settings overlay, merged into the seeded cli.json at
+  // container start. Keeps the host's theme (and the rest of the host CLI
+  // settings) untouched.
+  "theme": {
+    "name": "tokyonight"
+  }
+}
